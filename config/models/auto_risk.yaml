@@ -1,0 +1,200 @@
+# Auto Risk Scoring Model Configuration
+# Madurito - Insurance Risk ML
+
+name: auto_risk_scorer
+version: 1.0.0
+description: Modelo predictivo para scoring de riesgo en seguros de auto
+problem_type: binary_classification  # options: binary, multiclass, regression, survival
+target: claim_occurred  # binary: 1=siniestro en período X, 0=no
+prediction_target: risk_score  # 0-1000 scale (like credit score)
+prediction_horizon_months: 12  #預測未来12个月出險概率
+
+# Data
+data:
+  train_query: |
+    SELECT * FROM insurance_warehouse.training_dataset_auto
+    WHERE snapshot_date BETWEEN '2023-01-01' AND '2023-12-31'
+  validation_query: |
+    SELECT * FROM insurance_warehouse.training_dataset_auto
+    WHERE snapshot_date BETWEEN '2024-01-01' AND '2024-03-31'
+  test_query: |
+    SELECT * FROM insurance_warehouse.training_dataset_auto
+    WHERE snapshot_date BETWEEN '2024-04-01' AND '2024-06-30'
+  feature_view: auto_risk_features_v1
+  label_column: claim_occurred
+  weight_column: exposure_weight  # optional: weighted training for exposure
+
+# Features (list of feature names from feature store)
+features:
+  categorical:
+    - driver_age_group  # binned: <20, 20-25, 25-35, 35-50, >50
+    - vehicle_make
+    - vehicle_model
+    - vehicle_year_group
+    - postal_code_risk_zone  # zonificación de riesgo geográfico
+    - prior_claims_indicator  # 0/1 si tiene claims previos
+  numerical:
+    - driver_age
+    - years_of_licence
+    - annual_km_estimate
+    - vehicle_value
+    - coverage_deductible_ratio  # deducible / valor auto
+    - historical_claim_frequency_24m  # claims / año
+    - historical_claim_severity_avg_24m  # monto promedio
+    - payment_delay_avg_6m  # días de retraso promedio
+    - renewal_count  # número de renovaciones
+    - age_of_policy  # días desde emisión
+    - credit_bureau_score  # externo (si permite regulatorio)
+    - telematics_risk_score  # de dispositivos (si hay)
+  derived:
+    - vehicle_age  # Current year - vehicle_year
+    - exp_ratio  # prima / valor vehículo
+    - region_crime_index  # join con tabla externa
+
+# Model
+model:
+  algorithm: xgboost  # options: xgboost, lightgbm, catboost, glm, randomforest
+  hyperparameters:
+    xgboost:
+      n_estimators: 500
+      max_depth: 6
+      learning_rate: 0.05
+      subsample: 0.8
+      colsample_bytree: 0.8
+      min_child_weight: 1
+      gamma: 0.1
+      reg_alpha: 0.0
+      reg_lambda: 1.0
+      random_state: 42
+      n_jobs: -1
+      tree_method: hist
+    # alternative for GLM baseline:
+    # glm:
+    #   family: binomial
+    #   link: logit
+    #   alpha: 0.0  # L1
+    #   lambda: 1.0  # L2
+
+  preprocessing:
+    missing_numerical_strategy: mean
+    missing_categorical_strategy: mode
+    scaling: standard  # options: standard, minmax, robust, none
+    encoding:
+      categorical: target_encoding  # options: onehot, ordinal, target, catboost
+      target_smoothing: 1.0  # para target encoding smoothing
+    outlier_handling:
+      method: winsorize  # options: clip, winsorize, none
+      lower_percentile: 0.01
+      upper_percentile: 0.99
+
+# Validation
+validation:
+  strategy: temporal  # avoid leakage: train on older, validate on newer
+  cv_folds: 5
+  time_split:
+    train_start: '2023-01-01'
+    train_end: '2023-12-31'
+    val_start: '2024-01-01'
+    val_end: '2024-03-31'
+    test_start: '2024-04-01'
+    test_end: '2024-06-30'
+
+  metrics:
+    - roc_auc
+    - pr_auc  # precision-recall AUC (useful for imbalanced)
+    - gini  # 2*AUC - 1
+    - ks_statistic  # Kolmogorov-Smirnov
+    - brier_score  # calibration
+    - log_loss
+    - accuracy  # at optimal threshold
+
+  threshold_optimization:
+    method: youden  # options: youden, cost, f1, pre_recall
+    cost_matrix:
+      false_positive: 1.0  # cost of rejecting good risk
+      false_negative: 5.0  # cost of accepting bad risk (higher penalty)
+
+# Fairness
+fairness:
+  enabled: true
+  protected_attributes:
+    - driver_age_group
+    - gender  # if applicable and legal
+  metrics:
+    - disparate_impact_ratio
+    - selection_rate_ratio
+    - equal_opportunity_difference
+  thresholds:
+    disparate_impact_min: 0.8  # 80% rule
+    equal_opportunity_max_diff: 0.1
+
+# Explainability
+explainability:
+  method: shap  # shap, lime, tree_interpreter
+  shap:
+    n_samples: 1000
+    background_dataset_size: 1000
+    plot_type: bar  # bar, summary, dependence
+  lime:
+    n_features: 10
+    num_samples: 5000
+
+# Model registry & deployment
+deployment:
+  model_name: auto_risk_score_v1
+  description: "Auto risk predictor using XGBoost with telematics and bureau data"
+  stage: staging  # staging -> production
+  api_endpoint: /api/v1/score/auto
+  batch_size: 10000  # for batch scoring
+  timeout_ms: 500
+  min_ auc_deploy: 0.75  # minimum acceptable AUC
+
+  # Canary deployment
+  canary:
+    enabled: false  # set true for gradual rollout
+    percentage: 0.1  # 10% traffic to new model
+    metric: roc_auc  # monitor this metric during canary
+    degradation_threshold: 0.02  # AUC drop allowed
+
+# Retraining
+retraining:
+  schedule: monthly  # options: weekly, monthly, quarterly, manual
+  trigger_conditions:
+    - metric_drop:
+        metric: roc_auc
+        threshold: 0.02  # >2% drop triggers retrain
+    - drift:
+        metric: psi
+        threshold: 0.1  # PSI >0.1 triggers retrain
+  data_window_months: 24  # use last 24 months for retrain
+  approval_required: true  # manual approval before production
+
+# Monitoring
+monitoring:
+  enabled: true
+  reference_dataset: test_set  # baseline distribution
+  metrics:
+    - data_drift: psi  # population stability index
+    - performance: roc_auc
+    - prediction_distribution: mean, std, p05, p95
+    - fairness: disparate_impact_ratio
+  dashboard_url: http://localhost:8081  # Evidently
+  alert_channels:
+    - slack: "#ml-alerts"
+    - email: "data.science@company.com"
+
+# Business logic (optional)
+business_rules:
+  - rule: "minimum_exposure_months"
+    condition: "age_of_policy_months < 1"
+    action: "reject"
+    reason: "Insufficient history"
+  - rule: "high_risk_manual_review"
+    condition: "risk_score > 800"
+    action: "flag_for_manual"
+    reason: "High risk profile"
+
+---
+# Example Feature Definition (linked to feature_store)
+features_definition:
+  file: auto_risk_features.yaml  # in config/features/

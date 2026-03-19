@@ -1,0 +1,153 @@
+# Feast Feature Store Configuration
+# Project: insurance-risk-ml
+# Registry: PostgreSQL (online store) + Parquet (offline)
+
+project: insurance_risk
+
+registry:
+  registry_type: sql
+  path: postgresql://ml_user:ml_password@localhost:5432/feast_registry
+  # If using cloud: postgresql+psycopg2://...
+
+provider:
+  provider: local
+  # For GCP/AWS use: gcp, aws, azure
+
+online_store:
+  type: postgres
+  host: localhost
+  port: 5432
+  database: insurance_features_online
+  user: ml_user
+  password: ml_password
+  # For redis: type: redis, host: localhost, port: 6379
+
+offline_store:
+  type: filesystem  # Change to bigquery, redshift, snowflake, etc.
+  path: data/features/offline_store
+
+entity_key_columns:
+  - driver_id
+  - policy_id
+  - snapshot_date
+
+# ----------------------------
+# Entity Definitions
+# ----------------------------
+entities:
+  - name: driver
+    description: "Primary driver of the policy"
+    value_type: INT64
+    join_keys:
+      - driver_id
+
+  - name: policy
+    description: "Insurance policy"
+    value_type: INT64
+    join_keys:
+      - policy_id
+
+  - name: snapshot
+    description: "Snapshot date for point-in-time join"
+    value_type: UNIX_TIMESTAMP
+    join_keys:
+      - snapshot_date
+
+# ----------------------------
+# Feature Views
+# ----------------------------
+feature_views:
+  - name: auto_risk_features_v1
+    entities:
+      - name: policy
+        join_keys:
+          - policy_id
+      - name: driver
+        join_keys:
+          - driver_id
+      - name: snapshot
+        join_keys:
+          - snapshot_date
+    features:
+      - name: driver_age
+        dtype: INT64
+        description: Age of the driver in years
+      - name: driver_age_group
+        dtype: STRING
+        description: Age group (binned)
+      - name: vehicle_age
+        dtype: INT64
+        description: Age of the vehicle in years
+      - name: vehicle_value
+        dtype: FLOAT
+        description: Market value of vehicle in USD
+      - name: historical_claim_frequency_24m
+        dtype: FLOAT
+        description: Claims per year in last 24 months
+      - name: payment_delay_avg_6m
+        dtype: FLOAT
+        description: Average days late on payments (6 months)
+      - name: credit_bureau_score
+        dtype: FLOAT
+        description: External credit-based insurance score
+      - name: telematics_risk_score
+        dtype: FLOAT
+        description: Telematics-derived risk score (0-100)
+    # Offline source (batch)
+    batch_source:
+      type: parquet
+      path: data/features/offline_store/auto_risk_features.parquet
+      event_timestamp_column: snapshot_date
+    # Optional: stream source for real-time
+    stream_source:
+      type: kafka
+      brokers:
+        - localhost:9092
+      topic: auto_risk_features
+      event_timestamp_column: snapshot_date
+
+# ----------------------------
+# Feature Services
+# ----------------------------
+feature_services:
+  - name: auto_risk_service
+    description: "Complete feature set for auto risk model"
+    features:
+      - feature_view: auto_risk_features_v1
+        features:
+          - driver_age
+          - driver_age_group
+          - vehicle_age
+          - vehicle_value
+          - historical_claim_frequency_24m
+          - payment_delay_avg_6m
+          - credit_bureau_score
+          - telematics_risk_score
+
+# ----------------------------
+# On-Demand Features (computados en tiempo de consulta)
+# ----------------------------
+on_demand_feature_views:
+  - name: auto_risk_derived_features
+    entities:
+      - name: policy
+        join_keys:
+          - policy_id
+    sources:
+      - feature_view: auto_risk_features_v1
+        tags: {}
+    features:
+      - name: exp_ratio
+        dtype: FLOAT
+        description: Premium to vehicle value ratio
+        expression: premium_amount / NULLIF(vehicle_value, 0)
+      - name: risk_category
+        dtype: STRING
+        description: Manual risk bucket
+        expression: |
+          CASE
+            WHEN historical_claim_frequency_24m > 2 THEN 'very_high'
+            WHEN historical_claim_frequency_24m > 1 THEN 'high'
+            WHEN historical_claim_frequency_24m > 0.5 THEN 'medium'
+            ELSE 'low'
+          END

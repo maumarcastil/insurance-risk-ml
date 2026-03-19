@@ -1,0 +1,260 @@
+version: '3.8'
+
+# Services for local development of Insurance Risk ML infrastructure
+# Use: docker-compose up -d <service>
+# Profiles: [db, mlflow, airflow, feast, monitoring, all]
+
+x-common-env: &common-env
+  POSTGRES_USER: ml_user
+  POSTGRES_PASSWORD: ml_password
+  POSTGRES_DB: insurance_features
+
+services:
+  # ----------------------------
+  # PostgreSQL - Feature Store Metadata & ML Metadata
+  # ----------------------------
+  postgres:
+    image: postgres:15
+    container_name: insurance-postgres
+    profiles: [db, all]
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ml_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ----------------------------
+  # MinIO - S3-compatible object storage (for MLflow artifacts)
+  # ----------------------------
+  minio:
+    image: minio/minio:latest
+    container_name: insurance-minio
+    profiles: [storage, all]
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    command: minio server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # ----------------------------
+  # MLflow - Model tracking & registry
+  # ----------------------------
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    container_name: insurance-mlflow
+    profiles: [mlflow, all]
+    restart: unless-stopped
+    environment:
+      MLFLOW_TRACKING_URI: http://0.0.0.0:5000
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_data:/mlflow_artifacts
+    depends_on:
+      - minio
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --backend-store-uri postgresql+psycopg2://ml_user:ml_password@postgres:5432/mlflow_db
+      --default-artifact-root s3://mlflow-artifacts
+      --serve-artifacts
+
+  # ----------------------------
+  # Feast Feature Store (local online/offline)
+  # ----------------------------
+  feast:
+    image: feastdev/feast:latest
+    container_name: insurance-feast
+    profiles: [feast, all]
+    restart: unless-stopped
+    environment:
+      FEAST_REPO_PATH: /app/feast_repo
+      FEAST_HISTORICAL_FEATURE_RETRIEVAL__BATCH_SOURCE__FILE__FILE: /app/data/offline_store.parquet
+    ports:
+      - "6565:6565"  # Feast server
+      - "6570:6570"  # Feast UI (if available)
+    volumes:
+      - ./:/app
+    depends_on:
+      - postgres
+    command: >
+      feast feast serve
+      --host 0.0.0.0
+      --port 6565
+      --repos_path /app/config/feast_repo
+    working_dir: /app
+
+  feast-ui:
+    image: feastdev/feast-ui:latest
+    container_name: insurance-feast-ui
+    profiles: [feast, all]
+    restart: unless-stopped
+    environment:
+      FEAST_CORE_URL: http://feast:6565
+    ports:
+      - "8082:8080"
+    depends_on:
+      - feast
+
+  # ----------------------------
+  # Apache Airflow - Orchestration
+  # ----------------------------
+  airflow-postgres:
+    image: postgres:15
+    container_name: airflow-postgres
+    profiles: [airflow, all]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  airflow-webserver:
+    image: apache/airflow:2.7.3-python3.10
+    container_name: insurance-airflow-webserver
+    profiles: [airflow, all]
+    restart: unless-stopped
+    depends_on:
+      - airflow-postgres
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: ''
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'True'
+      _AIRFLOW_DB_UPGRADE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+    volumes:
+      - ./pipelines:/opt/airflow/dags
+      - ./scripts:/opt/airflow/scripts
+      - ./data:/opt/airflow/data
+    ports:
+      - "8080:8080"
+    command: webserver
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  airflow-scheduler:
+    image: apache/airflow:2.7.3-python3.10
+    container_name: insurance-airflow-scheduler
+    profiles: [airflow, all]
+    restart: unless-stopped
+    depends_on:
+      - airflow-postgres
+      - airflow-webserver
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres:5432/airflow
+    volumes:
+      - ./pipelines:/opt/airflow/dags
+      - ./scripts:/opt/airflow/scripts
+      - ./data:/opt/airflow/data
+    command: scheduler
+
+  # ----------------------------
+  # Evidently AI - ML Monitoring Dashboard
+  # ----------------------------
+  evidently:
+    image: evidentlyai/evidently:latest
+    container_name: insurance-evidently
+    profiles: [monitoring, all]
+    restart: unless-stopped
+    environment:
+      EVIDENTLY_PORT: 8081
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./monitoring/reports:/app/reports
+    command: evidently workspace start --host 0.0.0.0 --port 8081
+
+  # ----------------------------
+  # Grafana - Metrics & Dashboards (optional)
+  # ----------------------------
+  grafana:
+    image: grafana/grafana:latest
+    container_name: insurance-grafana
+    profiles: [monitoring, all]
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: insurance-prometheus
+    profiles: [monitoring, all]
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus
+      - prometheus_data:/prometheus
+
+  # ----------------------------
+  # Jupyter Lab - For exploration
+  # ----------------------------
+  jupyter:
+    image: jupyter/scipy-notebook:latest
+    container_name: insurance-jupyter
+    profiles: [dev, all]
+    restart: unless-stopped
+    environment:
+      JUPYTER_TOKEN: jupyter
+      NB_USER: jupyter
+      CHOWN_HOME: 'yes'
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./notebooks:/home/jupyter/work
+      - ./data:/home/jupyter/data
+      - ./config:/home/jupyter/config
+    command: start-notebook.sh --NotebookApp.token='jupyter' --NotebookApp.password=''
+
+volumes:
+  postgres_data:
+  minio_data:
+  mlflow_data:
+  airflow_postgres_data:
+  grafana_data:
+  prometheus_data:
+
+networks:
+  default:
+    name: insurance_network

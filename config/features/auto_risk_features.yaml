@@ -1,0 +1,416 @@
+# Feature Definitions for Auto Risk Scoring
+# Madurito - Insurance Risk ML
+
+features:
+  # ----------------------------
+  # Demographics
+  # ----------------------------
+  - name: driver_age
+    description: Edad del conductor principal
+    type: numerical
+    dtype: int32
+    constraints:
+      min: 16
+      max: 100
+    preprocessing:
+      - winsorize:
+          lower_percentile: 0.01
+          upper_percentile: 0.99
+    imputation:
+      strategy: median
+    drift_importance: high
+
+  - name: driver_age_group
+    description: Grupo de edad del conductor (binned)
+    type: categorical
+    dtype: category
+    categories: ["<20", "20-25", "25-35", "35-50", "50+"]
+    preprocessing:
+      - create_by_binning:
+          input: driver_age
+          bins: [0, 20, 25, 35, 50, 150]
+          labels: ["<20", "20-25", "25-35", "35-50", "50+"]
+    imputation:
+      strategy: mode
+
+  - name: years_of_licence
+    description: Años de experiencia de licencia de conducir
+    type: numerical
+    dtype: float32
+    constraints:
+      min: 0
+      max: 80
+    preprocessing:
+      - log_transform:
+          add_one: true  # log1p
+    imputation:
+      strategy: median
+
+  # ----------------------------
+  # Vehicle Info
+  # ----------------------------
+  - name: vehicle_year
+    description: Año de fabricación del vehículo
+    type: numerical
+    dtype: int16
+    constraints:
+      min: 1990
+      max: 2025
+    preprocessing:
+      - create_derived:
+          name: vehicle_age
+          formula: "current_year - vehicle_year"
+          dtype: int16
+    imputation:
+      strategy: median
+
+  - name: vehicle_make
+    description: Marca del vehículo
+    type: categorical
+    dtype: category
+    preprocessing:
+      - group_rare_categories:
+          threshold: 0.01  # <1% agrupados como "OTHER"
+    imputation:
+      strategy: mode
+      fill_value: "UNKNOWN"
+
+  - name: vehicle_model
+    description: Modelo del vehículo
+    type: categorical
+    dtype: category
+    preprocessing:
+      - target_encoding:
+          smoothing: 1.0
+          min_samples: 100
+    imputation:
+      strategy: mode
+
+  - name: vehicle_value
+    description: Valor de mercado del vehículo (USD)
+    type: numerical
+    dtype: float32
+    constraints:
+      min: 0
+      max: 500000
+    preprocessing:
+      - log_transform:
+          add_one: true
+      - standard_scaler:
+          mean: null  # calculate from training
+          std: null
+    imputation:
+      strategy: median
+
+  # ----------------------------
+  # Policy Details
+  # ----------------------------
+  - name: sum_insured
+    description: Suma asegurada del vehículo
+    type: numerical
+    dtype: float32
+
+  - name: coverage_deductible
+    description: Deducible de la póliza
+    type: numerical
+    dtype: float32
+
+  - name: coverage_deductible_ratio
+    description: Ratio deducible/valor del auto
+    type: numerical
+    dtype: float32
+    preprocessing:
+      - clip:
+          min: 0
+          max: 1
+    create_formula: "coverage_deductible / NULLIF(vehicle_value, 0)"
+
+  - name: premium_amount
+    description: Prima anual de la póliza
+    type: numerical
+    dtype: float32
+
+  - name: exp_ratio
+    description: Ratio prima/valor del auto (exp_ratio = premium/vehicle_value)
+    type: numerical
+    dtype: float32
+    preprocessing:
+      - clip:
+          min: 0
+          max: 2
+    create_formula: "premium_amount / NULLIF(vehicle_value, 0)"
+
+  - name: policy_age_days
+    description: Días desde la emisión de la póliza
+    type: numerical
+    dtype: int32
+
+  - name: renewal_count
+    description: Número de renovaciones de la póliza
+    type: numerical
+    dtype: int32
+    imputation:
+      strategy: constant
+      fill_value: 0
+
+  # ----------------------------
+  # Historical Claims (Behavioral)
+  # ----------------------------
+  - name: historical_claim_count_24m
+    description: Número de siniestros en últimos 24 meses
+    type: numerical
+    dtype: int32
+    source_table: claims_history
+    aggregation:
+      function: count
+      time_window: 24m
+      group_by: policy_id
+      date_column: claim_date
+    imputation:
+      strategy: constant
+      fill_value: 0
+
+  - name: historical_claim_frequency_24m
+    description: Frecuencia de siniestros (claims/year) en 24m
+    type: numerical
+    dtype: float32
+    create_formula: "historical_claim_count_24m / 2.0"  # 24 months = 2 years
+    imputation:
+      strategy: constant
+      fill_value: 0.0
+
+  - name: historical_claim_severity_avg_24m
+    description: Monto promedio de siniestros en últimos 24 meses
+    type: numerical
+    dtype: float32
+    aggregation:
+      function: avg
+      time_window: 24m
+      group_by: policy_id
+      date_column: claim_date
+      value_column: payout_amount
+    imputation:
+      strategy: constant
+      fill_value: 0.0
+
+  - name: days_since_last_claim
+    description: Días desde el último siniestro
+    type: numerical
+    dtype: int32
+    aggregation:
+      function: datediff
+      group_by: policy_id
+      date_column: claim_date
+      latest: true
+    imputation:
+      strategy: constant
+      fill_value: 9999  # "never had claim"
+
+  # ----------------------------
+  # Payment History
+  # ----------------------------
+  - name: payment_delay_avg_6m
+    description: Días de retraso promedio en pagos últimos 6 meses
+    type: numerical
+    dtype: float32
+    source_table: payments
+    aggregation:
+      function: avg
+      time_window: 6m
+      group_by: policy_id
+      date_column: payment_date
+      value_column: days_overdue
+    imputation:
+      strategy: constant
+      fill_value: 0.0
+
+  - name: missed_payment_count_6m
+    description: Número de pagos perdidos en últimos 6 meses
+    type: numerical
+    dtype: int32
+    aggregation:
+      function: count
+      time_window: 6m
+      group_by: policy_id
+      date_column: payment_date
+      filter: "status = 'missed'"
+    imputation:
+      strategy: constant
+      fill_value: 0
+
+  - name: payment_timeliness_ratio_6m
+    description: Porcentaje de pagos a tiempo últimos 6 meses
+    type: numerical
+    dtype: float32
+    aggregation:
+      function: "CASE WHEN status = 'on_time' THEN 1 ELSE 0 END"
+      time_window: 6m
+      group_by: policy_id
+      date_column: payment_date
+    imputation:
+      strategy: constant
+      fill_value: 1.0
+
+  # ----------------------------
+  # External / Alternative Data
+  # ----------------------------
+  - name: credit_bureau_score
+    description: Score de crédito bureaus (si regulatory allowed)
+    type: numerical
+    dtype: float32
+    constraints:
+      min: 300
+      max: 850
+    source: external_api
+    api_endpoint: /api/bureau/score
+    imputation:
+      strategy: median
+    fairness_note: |
+      Check local regulations. In some jurisdictions (certain US states, EU),
+      using credit-based insurance scores may be restricted or require disclosure.
+
+  - name: telematics_risk_score
+    description: Score de riesgo basado en telematics (hard braking, speed, etc.)
+    type: numerical
+    dtype: float32
+    constraints:
+      min: 0
+      max: 100
+    source: external_api
+    api_endpoint: /api/telematics/score
+    imputation:
+      strategy: median
+      fill_value: 50.0  # neutral score
+
+  - name: geo_risk_index
+    description: Índice de riesgo geográfico (catástrofe, criminalidad, tráfico)
+    type: numerical
+    dtype: float32
+    source: geo_lookup_table
+    lookup_join:
+      table: geo_risk_zones
+      on: postal_code
+      column: risk_index
+    imputation:
+      strategy: median
+
+  - name: weather_risk_score
+    description: Score de riesgo climático de la zona (lluvia, nieve, huracanes)
+    type: numerical
+    dtype: float32
+    source: weather_api
+    api_endpoint: /api/weather/risk?location=postal_code
+    aggregation: mean_over_policy_period
+
+  # ----------------------------
+  # Interaction Features (Derived on-the-fly or precomputed)
+  # ----------------------------
+  - name: age_vehicle_interaction
+    description: Interacción edad conductor × antigüedad vehículo
+    type: numerical
+    dtype: float32
+    create_formula: "driver_age * vehicle_age"
+    preprocessing:
+      - standard_scaler: {}
+
+  - name: value_deductible_ratio
+    description: Ratio deducible/valor del auto (inverso de coverage_deductible_ratio)
+    type: numerical
+    dtype: float32
+    create_formula: "coverage_deductible / NULLIF(vehicle_value, 0)"
+    preprocessing:
+      - clip:
+          min: 0
+          max: 1
+
+  # ----------------------------
+  # Temporal Features
+  # ----------------------------
+  - name: policy_month
+    description: Mes de vigencia de la póliza (1-12)
+    type: numerical
+    dtype: int8
+    create_formula: "EXTRACT(MONTH FROM effective_date)"
+
+  - name: policy_weekday
+    description: Día de la semana de emisión (0-6)
+    type: numerical
+    dtype: int8
+    create_formula: "EXTRACT(DOW FROM effective_date)"
+
+# ----------------------------
+# Feature Set for Model
+# ----------------------------
+feature_set:
+  name: auto_risk_features_v1
+  description: "Feature set v1 for auto risk scoring (28 features)"
+  features:
+    - driver_age
+    - driver_age_group
+    - years_of_licence
+    - vehicle_age
+    - vehicle_make
+    - vehicle_model
+    - vehicle_value
+    - coverage_deductible_ratio
+    - exp_ratio
+    - policy_age_days
+    - renewal_count
+    - historical_claim_frequency_24m
+    - historical_claim_severity_avg_24m
+    - days_since_last_claim
+    - payment_delay_avg_6m
+    - missed_payment_count_6m
+    - payment_timeliness_ratio_6m
+    - credit_bureau_score
+    - telematics_risk_score
+    - geo_risk_index
+    - age_vehicle_interaction
+    # optionally: weather_risk_score if available
+
+  # Feature importance from baseline model (update after training)
+  # importance: auto_risk_model_v1_features_importance.json
+
+# Staging features (to be engineered after initial baseline)
+feature_engineering_pipeline:
+  steps:
+    - name: "preprocess_raw"
+      description: "Load raw data and apply basic cleaning"
+      transforms:
+        - remove_duplicates
+        - filter_by_date_range
+        - standardize_column_names
+
+    - name: "create_features"
+      description: "Generate derived features"
+      transforms:
+        - create_age_groups
+        - calculate_vehicle_age
+        - compute_ratios
+
+    - name: "merge_external"
+      description: "Join external datasets (bureau, geo, weather, telematics)"
+      transforms:
+        - left_join_bureau_scores
+        - left_join_geo_index
+        - left_join_telematics
+
+    - name: "quality_checks"
+      description: "Great Expectations validation"
+      transforms:
+        - validate_schema
+        - validate_value_ranges
+        - detect_outliers
+
+    - name: "split_data"
+      description: "Temporal split into train/val/test"
+      transforms:
+        - split_by_snapshot_date:
+            train_end: '2023-12-31'
+            val_end: '2024-03-31'
+            test_end: '2024-06-30'
+
+  output:
+    train_table: "features.auto_risk_train_v1"
+    val_table: "features.auto_risk_val_v1"
+    test_table: "features.auto_risk_test_v1"
